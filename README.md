@@ -12,6 +12,9 @@ Tickle Settlement는 부트캠프 팀 프로젝트 [티클(TicketCloud)](https:/
 **Infra & Test**  
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17.6-4169E1?logo=postgresql&logoColor=white) ![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white) ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white) ![Testcontainers](https://img.shields.io/badge/Testcontainers-291A3F?logoColor=white)
 
+**AI Tool**  
+![Claude Code](https://img.shields.io/badge/Claude%20Code-D97757?logo=claude&logoColor=white)
+
 ---
 
 ## 📌 재구현 배경
