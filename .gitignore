@@ -44,3 +44,5 @@ out/
 
 .claude/
 CLAUDE.md
+settlement-batch-report.md
+settlement-batch-implementation.md

@@ -138,6 +138,16 @@ class DailySettlementBatchIntegrationTest {
                 createdAt, createdAt, entry.getId());
     }
 
+    // 조정 감지의 스캔 창 상한은 '실제 지금'이라, entry_updated_at만큼은 미래 날짜를 쓸 수 없다.
+    // 원래 일자(entry_created_at)는 집계 날짜 식별용이라 미래여도 되지만, 변경 시각은 창 안에 들어와야 한다.
+    private void createCanceledEntryUpdatedRecently(long salesAmount, LocalDateTime createdAt) {
+        createSettlementEntry(salesAmount, "CANCELED", createdAt);
+        jdbcTemplate.update("""
+                UPDATE settlement_entry SET entry_updated_at = ?
+                WHERE settlement_entry_id = (SELECT MAX(settlement_entry_id) FROM settlement_entry)
+                """, LocalDateTime.now().minusMinutes(5));
+    }
+
     private JobParameters jobParameters(LocalDate targetDate) {
         return new JobParametersBuilder()
                 .addString("targetDate", targetDate.toString())
@@ -170,6 +180,34 @@ class DailySettlementBatchIntegrationTest {
                     host.getId(), performance.getId());
             assertThat(row.get("entry_type")).isEqualTo("NORMAL");
             assertThat(((Number) row.get("sales_amount")).longValue()).isEqualTo(30000L);
+        }
+
+        @Test
+        @DisplayName("어제 팔리고 집계 전에 취소된 건은 조정도 집계도 되지 않는다. (Step 순서 보장)")
+        void neitherAdjustsNorAggregates_whenCanceledBeforeFirstClose() throws Exception {
+
+            // given: 아직 NORMAL이 없는 날짜에, 그날 생성됐다가 배치 전에 취소된 건.
+            // 조정 감지(1단계)가 신규 집계(2단계)보다 먼저 돌기 때문에, 이 시점엔 그 날짜에 NORMAL이
+            // 없어 EXISTS 판정에서 걸러진다. 순서가 뒤바뀌면 여기서 ADJUSTMENT가 만들어져 이중 차감된다.
+            LocalDate targetDate = LocalDate.of(2031, 4, 1);
+            SettlementBatchFixture.setAdjustmentCheckpoint(jdbcTemplate, LocalDateTime.now().minusHours(1));
+            createSettlementEntry(10000L, "WAITING", targetDate.atTime(10, 0));
+            createCanceledEntryUpdatedRecently(50000L, targetDate.atTime(11, 0));
+
+            // when
+            JobExecution jobExecution = jobLauncherTestUtils.launchJob(jobParameters(targetDate));
+
+            // then
+            assertThat(jobExecution.getStatus()).isEqualTo(BatchStatus.COMPLETED);
+
+            // 조정은 만들어지지 않았고
+            assertThat(jdbcTemplate.queryForList(
+                    "SELECT 1 FROM settlement_daily WHERE member_id = ? AND entry_type = 'ADJUSTMENT'", host.getId()))
+                    .isEmpty();
+            // 취소분은 애초에 WAITING 필터에서 빠져 NORMAL에도 들어가지 않았다.
+            Map<String, Object> normal = jdbcTemplate.queryForMap(
+                    "SELECT * FROM settlement_daily WHERE member_id = ? AND entry_type = 'NORMAL'", host.getId());
+            assertThat(((Number) normal.get("sales_amount")).longValue()).isEqualTo(10000L);
         }
 
         @Test

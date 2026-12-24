@@ -1,0 +1,13 @@
+global:
+  # 짧은 배치(수십 초~몇 분)도 촘촘히 잡으려고 기본 15s보다 짧게 잡는다.
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: 'tickle-app'
+    metrics_path: '/actuator/prometheus'
+    static_configs:
+      # 앱은 bootRun으로 호스트에서 직접 뜨고, Prometheus는 컨테이너 안에 있으니
+      # host.docker.internal로 호스트 포트(8099)에 접근한다(Docker Desktop 기준).
+      # 8080이 아니라 8099인 이유: WSL이 8080을 예약하고 있어 application.yaml의 server.port를 8099로 바꿨다.
+      # 둘 중 하나를 바꾸면 다른 쪽도 같이 맞춰야 스크레이프가 끊기지 않는다.
+      - targets: ['host.docker.internal:8099']

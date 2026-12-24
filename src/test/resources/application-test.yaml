@@ -12,3 +12,11 @@ app:
     secret-key: test-secret-key-only-used-in-unit-and-integration-tests-1234567890
     access-expiration-time: 3600000    # 1시간 (ms)
     refresh-expiration-time: 86400000  # 1일 (ms)
+
+# 정산 배치 운영 스케줄러는 테스트에서 끈다.
+# 켜두면 @SpringBootTest가 컨텍스트를 띄우는 동안 00:05/00:10/00:20 크론이 살아 있게 되고,
+# 테스트가 직접 실행한 잡과 스케줄러가 띄운 잡이 같은 JobParameters로 충돌할 수 있다.
+settlement:
+  batch:
+    scheduler:
+      enabled: false

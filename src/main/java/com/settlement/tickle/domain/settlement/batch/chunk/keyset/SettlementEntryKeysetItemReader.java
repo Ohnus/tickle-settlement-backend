@@ -12,7 +12,8 @@ import java.util.List;
 
 // Reader 실행
 // 스텝당 딱 한 번, 읽기 시작 전에 reader.open(executionContext) 호출.
-// 최초 실행이면 컨텍스트가 비어 있어서 lastId가 0부터 시작. 재시작이면 이전에 저장해둔 값부터 이어감.
+// 최초 실행이면 MIN(id) 선조회로 타겟 날짜의 시작 id를 찾아 lastId를 그 직전 값으로 맞춘다(아래 SELECT_MIN_ID_SQL 주석 참고).
+// 재시작이면 이전에 저장해둔 체크포인트부터 이어감.
 // 청크(5,000) 루프 반복 - read()가 최대 5,000번 호출되며 청크 채움.
 // - currentPage(현재 페이지 반복자)가 비어 있으면 loadNextPage() 호출.
 // - jdbcTemplate.query(..) 실행 -> RowMapper가 각 행을 DTO로 변환하여 최대 5,000건인 새 페이지를 currentPage에 세팅.
@@ -45,6 +46,27 @@ public class SettlementEntryKeysetItemReader implements ItemStreamReader<KeysetS
               AND se.settlement_entry_id > ?
             ORDER BY se.settlement_entry_id
             LIMIT ?
+            """;
+
+    // 타겟 날짜 대상 건들의 시작 id를 미리 구한다.
+    // lastId를 0부터 시작하면 첫 페이지 쿼리가 se.settlement_entry_id > 0 이 되어,
+    // 플래너가 PK 인덱스를 id 순으로 타면서 과거 데이터를 전부 훑고 날짜 필터로 버린 뒤에야 첫 매칭 행에 도달한다
+    // (두 번째 페이지부터는 lastId가 이미 타겟 구간 안이라 정상 속도). 즉 첫 페이지만 유독 느려지는데,
+    // 근본 원인은 "필터하는 축(entry_created_at)"과 "페이징하는 축(settlement_entry_id)"이 다르다는 것이다.
+    // 그래서 날짜 조건을 id 시작점으로 한 번 변환해두고, 페이징은 그 지점부터 시작한다.
+    //
+    // MIN(id)를 시작점으로 써도 누락이 없는 이유:
+    // BIGSERIAL id와 NOW()(= 트랜잭션 시작 시각)는 동시 트랜잭션에서 미세하게 역전될 수 있지만,
+    // MIN(id)는 조건을 만족하는 행 중 가장 작은 id이므로 그보다 작은 id를 가진 매칭 행은 정의상 없다.
+    // 다만 [minId, maxId] 구간 안에 다른 날짜 행이 섞일 수는 있으므로 날짜 조건은 페이지 쿼리에 그대로 유지한다.
+    private static final String SELECT_MIN_ID_SQL = """
+            SELECT MIN(se.settlement_entry_id)
+            FROM settlement_entry se
+            JOIN status st ON st.status_id = se.status_id
+            WHERE st.status_type = 'SETTLEMENT'
+              AND st.status_description = 'WAITING'
+              AND se.entry_created_at >= ?
+              AND se.entry_created_at < ?
             """;
 
     private final JdbcTemplate jdbcTemplate;
@@ -83,7 +105,17 @@ public class SettlementEntryKeysetItemReader implements ItemStreamReader<KeysetS
 
     @Override
     public void open(ExecutionContext executionContext) throws ItemStreamException {
-        this.lastId = executionContext.getLong(LAST_ID_CONTEXT_KEY, 0L);
+        // 재시작이면 체크포인트를 그대로 이어받는다. getLong(key, 0L)로 기본값을 쓰면
+        // "재시작인데 lastId가 0" 인 경우와 "최초 실행" 을 구분할 수 없어서 containsKey로 먼저 가른다.
+        if (executionContext.containsKey(LAST_ID_CONTEXT_KEY)) {
+            this.lastId = executionContext.getLong(LAST_ID_CONTEXT_KEY);
+            return;
+        }
+
+        Long minId = jdbcTemplate.queryForObject(SELECT_MIN_ID_SQL, Long.class, targetDate, nextDate);
+        // 대상이 하나도 없으면 id > Long.MAX_VALUE 가 항상 false라 첫 페이지가 빈 결과를 내고
+        // read()가 바로 null을 리턴 -> Step이 정상 종료된다.
+        this.lastId = (minId == null) ? Long.MAX_VALUE : minId - 1;
     }
 
     @Override

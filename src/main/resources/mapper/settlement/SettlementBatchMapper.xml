@@ -34,4 +34,184 @@
         GROUP BY se.member_id, se.performance_id, se.performance_title
     </insert>
 
+    <!--
+      조정 감지: 이미 마감된 일간 NORMAL을 사후에 건드린 건을 일간 ADJUSTMENT로 기록한다.
+
+      [대상을 CANCELED로 한정하는 이유]
+      entry_updated_at만으로 거르면 WAITING -> COMPLETED 전환(공연 종료 3일 후 배치)까지 걸린다.
+      그 전이는 금액을 전혀 바꾸지 않으므로 조정이 불필요한데, 그대로 두면 매번 쓸모없는
+      ADJUSTMENT가 양산된다. 금액을 바꾸는 전이는 취소뿐이라 상태를 CANCELED로 못박는다.
+
+      [금액을 음수로 넣는 이유]
+      이미 NORMAL에 WAITING으로 집계되어 있는 분량을 상쇄해야 한다. 부호만 뒤집어 넣으면
+      SUM(NORMAL) + SUM(ADJUSTMENT)가 그대로 최종 정산액이 되어 조회 측에 부호 규칙이 생기지 않는다.
+      refund_amount는 취소 시에도 건별 쪽이 0으로 남아(ReservationService.cancel은 상태만 변경)
+      결과적으로 0이 들어간다 — "환불이 있었다"는 사실은 건별 테이블과 상태이력이 갖고 있고,
+      집계 테이블은 "정산 금액에 미치는 영향"만 표현한다.
+
+      [settlement_date를 원래 일자로 유지하는 이유]
+      조정을 배치 실행일로 소급 이동시키면 "7월분 정산"의 숫자가 8월에 바뀐다. 원래 일자는 그대로 두고,
+      실제 반영 시점은 settlement_daily_created_at에 남긴다.
+
+      [창(window)을 닫힌 구간으로 잡는 이유]
+      상한을 batchStartedAt으로 고정하지 않으면, 잡이 도는 중에 갱신된 건이 이번 실행에 포함되면서
+      동시에 다음 실행의 기준점(lastProcessedAt = batchStartedAt)보다 미래가 되어 두 번 처리된다.
+
+      [EXISTS가 "어제" 건을 자연스럽게 걸러주는 이유]
+      이 쿼리는 신규 집계(aggregateDailyNormal)보다 먼저 실행된다. 그래서 어제 날짜에는 아직
+      NORMAL이 없고, "어제 팔리고 오늘 배치 전에 취소된 건"은 EXISTS에 걸러져 조정 대상에서 빠진다.
+      그 건은 곧이어 도는 신규 집계의 WAITING 필터가 알아서 제외한다(애초에 집계되지 않음).
+    -->
+    <insert id="insertDailyAdjustments">
+        INSERT INTO settlement_daily (
+        member_id, performance_id, performance_title, settlement_date, entry_type,
+        sales_amount, refund_amount, gross_amount, commission, net_amount,
+        settlement_daily_created_at
+        )
+        SELECT
+        se.member_id,
+        se.performance_id,
+        se.performance_title,
+        se.entry_created_at::date,
+        'ADJUSTMENT',
+        -SUM(se.sales_amount),
+        -SUM(se.refund_amount),
+        -SUM(se.gross_amount),
+        -SUM(se.commission),
+        -SUM(se.net_amount),
+        #{batchStartedAt}
+        FROM settlement_entry se
+        JOIN status st ON st.status_id = se.status_id
+        WHERE st.status_type = 'SETTLEMENT'
+        AND st.status_description = 'CANCELED'
+        AND se.entry_updated_at &gt; #{lastProcessedAt}
+        AND se.entry_updated_at &lt;= #{batchStartedAt}
+        AND EXISTS (
+        SELECT 1
+        FROM settlement_daily sd
+        WHERE sd.entry_type = 'NORMAL'
+        AND sd.member_id = se.member_id
+        AND sd.performance_id = se.performance_id
+        AND sd.settlement_date = se.entry_created_at::date
+        )
+        GROUP BY se.member_id, se.performance_id, se.performance_title, se.entry_created_at::date
+    </insert>
+
+    <!--
+      월간 전파: 방금 만든 일간 ADJUSTMENT 중 "이미 마감된 달"에 속한 것만 월간 ADJUSTMENT로 올린다.
+
+      "지난 실행 이후 변경분을 다시 스캔"하는 게 아니라, 바로 위 insertDailyAdjustments가 만든 행에
+      대한 즉시 존재 여부 체크다. 이번 실행이 만든 행은 settlement_daily_created_at = batchStartedAt으로
+      기록되므로 그 값으로 식별한다.
+
+      월간 NORMAL이 아직 없으면(= 월간 마감 전) 아무것도 만들지 않는다. 그 경우 다가올 정기 월간
+      배치(aggregateMonthlyNormal)가 일간 NORMAL + ADJUSTMENT를 함께 합산하므로 자연히 반영된다.
+    -->
+    <insert id="propagateMonthlyAdjustments">
+        INSERT INTO settlement_monthly (
+        member_id, performance_id, performance_title, settlement_year, settlement_month, entry_type,
+        sales_amount, refund_amount, gross_amount, commission, net_amount,
+        settlement_monthly_created_at
+        )
+        SELECT
+        sd.member_id,
+        sd.performance_id,
+        sd.performance_title,
+        EXTRACT(YEAR FROM sd.settlement_date)::int,
+        EXTRACT(MONTH FROM sd.settlement_date)::int,
+        'ADJUSTMENT',
+        SUM(sd.sales_amount),
+        SUM(sd.refund_amount),
+        SUM(sd.gross_amount),
+        SUM(sd.commission),
+        SUM(sd.net_amount),
+        NOW()
+        FROM settlement_daily sd
+        WHERE sd.entry_type = 'ADJUSTMENT'
+        AND sd.settlement_daily_created_at = #{batchStartedAt}
+        AND EXISTS (
+        SELECT 1
+        FROM settlement_monthly sm
+        WHERE sm.entry_type = 'NORMAL'
+        AND sm.member_id = sd.member_id
+        AND sm.performance_id = sd.performance_id
+        AND sm.settlement_year = EXTRACT(YEAR FROM sd.settlement_date)::int
+        AND sm.settlement_month = EXTRACT(MONTH FROM sd.settlement_date)::int
+        )
+        GROUP BY sd.member_id, sd.performance_id, sd.performance_title,
+        EXTRACT(YEAR FROM sd.settlement_date), EXTRACT(MONTH FROM sd.settlement_date)
+    </insert>
+
+    <!--
+      월간 마감: 대상 월의 일간 행을 전부 합산해 월간 NORMAL을 만든다.
+
+      entry_type 필터가 없는 것은 의도된 것이다 — NORMAL과 ADJUSTMENT를 함께 더해야 그 달의
+      실제 정산액이 된다. ADJUSTMENT는 음수로 저장되므로 단순 SUM으로 상쇄된다.
+
+      settlement_year/month는 배치 실행월이 아니라 집계 대상월을 그대로 넣는다(파라미터로 전달).
+      settlement_date 비교를 범위 조건으로 쓰는 이유는 EXTRACT(...)로 묶으면 인덱스를 못 타기 때문.
+    -->
+    <insert id="aggregateMonthlyNormal">
+        INSERT INTO settlement_monthly (
+        member_id, performance_id, performance_title, settlement_year, settlement_month, entry_type,
+        sales_amount, refund_amount, gross_amount, commission, net_amount,
+        settlement_monthly_created_at
+        )
+        SELECT
+        sd.member_id,
+        sd.performance_id,
+        sd.performance_title,
+        #{settlementYear},
+        #{settlementMonth},
+        'NORMAL',
+        SUM(sd.sales_amount),
+        SUM(sd.refund_amount),
+        SUM(sd.gross_amount),
+        SUM(sd.commission),
+        SUM(sd.net_amount),
+        NOW()
+        FROM settlement_daily sd
+        WHERE sd.settlement_date &gt;= #{monthStart}::date
+        AND sd.settlement_date &lt; #{nextMonthStart}::date
+        GROUP BY sd.member_id, sd.performance_id, sd.performance_title
+    </insert>
+
+    <!--
+      WAITING -> COMPLETED 전환 대상의 상태이력을 남긴다(append-only).
+
+      반드시 updateEntriesToCompleted보다 먼저 실행해야 한다. previous_status_id를 se.status_id에서
+      읽기 때문에, UPDATE가 먼저 돌면 이전 상태가 아니라 변경 후 상태가 기록된다.
+
+      status_id를 JOIN이 아니라 파라미터로 받는 이유: 짝이 되는 UPDATE문이 JOIN을 쓰기 어렵고,
+      두 쿼리가 '완전히 동일한 조건'이어야 이력과 상태가 어긋나지 않기 때문이다. 하드코딩이 아니라
+      StatusRepository.findByTypeAndDescription으로 조회한 값을 넘겨받는다.
+    -->
+    <insert id="insertCompletionHistories">
+        INSERT INTO settlement_status_history (
+        settlement_entry_id, previous_status_id, changed_status_id, change_reason, changed_at
+        )
+        SELECT
+        se.settlement_entry_id,
+        se.status_id,
+        #{completedStatusId},
+        '공연 종료 후 정산 완료',
+        #{changedAt}
+        FROM settlement_entry se
+        WHERE se.status_id = #{waitingStatusId}
+        AND se.performance_end_date &lt;= #{endDateCutoff}
+    </insert>
+
+    <!--
+      위 이력과 동일한 조건으로 상태를 전환한다.
+      entry_updated_at은 JPA(@LastModifiedDate)가 아니라 SQL이 직접 갱신해야 한다 — 이 경로는
+      엔티티를 거치지 않기 때문이다. 조정 감지는 CANCELED만 보므로 이 갱신이 조정을 유발하지 않는다.
+    -->
+    <update id="updateEntriesToCompleted">
+        UPDATE settlement_entry
+        SET status_id = #{completedStatusId},
+        entry_updated_at = #{updatedAt}
+        WHERE status_id = #{waitingStatusId}
+        AND performance_end_date &lt;= #{endDateCutoff}
+    </update>
+
 </mapper>

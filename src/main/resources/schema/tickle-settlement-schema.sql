@@ -85,10 +85,20 @@ CREATE TABLE IF NOT EXISTS settlement_entry (
                                   entry_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()  -- 상태 변경 시 갱신 (JPA @LastModifiedDate) — 일간 배치의 조정 대상 판별 기준
 );
 
--- 조회를 위한 인덱스(성능용, 무결성과 무관): 일간 배치가 "지난 실행 이후 변경된 건"을 조회할 때 이 컬럼으로 필터링한다.
--- 있고 없고 차이를 직접 비교해보기 위해 우선 주석 처리.
--- CREATE INDEX IF NOT EXISTS idx_settlement_entry_updated_at
---     ON settlement_entry (entry_updated_at);
+-- 조회를 위한 인덱스(성능용, 무결성과 무관).
+--
+-- (1) 건별 -> 일간 신규 집계가 "타겟 날짜의 WAITING 건"을 찾을 때 사용.
+--     Tasklet vs Keyset 성능 비교(2026-12-24)에서 채택이 확정된 인덱스다. 비교 당시에는
+--     DBeaver로 수동 생성해서 측정했고, 결론이 난 뒤 여기에 반영했다.
+--     주의: entry_created_at::date 로 캐스팅해 비교하면 이 인덱스를 타지 못한다(인덱스는 원본 값 기준).
+--     반드시 범위 조건(>= 당일, < 다음날)으로 쓸 것.
+CREATE INDEX IF NOT EXISTS idx_settlement_entry_status_created_at
+    ON settlement_entry (status_id, entry_created_at);
+
+-- (2) 일간 배치의 조정 감지가 "지난 실행 이후 변경된 건"을 찾을 때 사용.
+--     조정 감지 구현 전까지는 쓰는 쿼리가 없어서 주석 처리해뒀다가, 구현과 함께 활성화했다.
+CREATE INDEX IF NOT EXISTS idx_settlement_entry_updated_at
+    ON settlement_entry (entry_updated_at);
 
 -- 정산 상태 변경 이력 (append-only, 감사 추적용)
 CREATE TABLE IF NOT EXISTS settlement_status_history (
@@ -101,7 +111,10 @@ CREATE TABLE IF NOT EXISTS settlement_status_history (
 );
 
 -- 조회를 위한 인덱스(성능용, 무결성과 무관): 정산 건 하나의 이력을 조회할 때 사용
--- (FK는 Postgres가 자동으로 인덱싱해주지 않음). 마찬가지로 우선 주석 처리.
+-- (FK는 Postgres가 자동으로 인덱싱해주지 않음).
+-- 아직 주석 처리 상태로 둔다 — 이력을 "조회"하는 기능(감사 조회 API)이 미구현이라 이 인덱스를 타는
+-- 쿼리가 없고, 반면 COMPLETED 전환 배치가 이 테이블에 대량 INSERT를 하므로 지금은 쓰기 비용만 늘린다.
+-- 이력 조회 기능을 구현할 때 함께 활성화할 것.
 -- CREATE INDEX IF NOT EXISTS idx_settlement_status_history_entry
 --     ON settlement_status_history (settlement_entry_id);
 

@@ -21,5 +21,28 @@ services:
     ports:
       - "${REDIS_PORT}:6379"
 
+  # Tasklet vs 청크 배치 비교 실험용 - GC/커넥션 점유 시간을 대시보드로 보기 위해 추가.
+  # 앱은 bootRun으로 호스트에서 직접 뜨므로 host.docker.internal로 스크레이프한다(monitoring/prometheus.yml).
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: tickle-prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: tickle-grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards
+    depends_on:
+      - prometheus
+
 volumes:
   tickle-settlement:

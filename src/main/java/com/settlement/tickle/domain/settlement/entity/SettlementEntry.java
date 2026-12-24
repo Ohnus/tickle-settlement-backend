@@ -112,4 +112,14 @@ public class SettlementEntry {
     public void cancel(Status canceledStatus) {
         this.status = canceledStatus;
     }
+
+    // 정산 완료 처리: WAITING -> COMPLETED. 공연 종료 + 3일이 지난 건을 배치가 전환한다.
+    // 이 전이는 금액을 바꾸지 않으므로 조정(adjustment) 대상이 아니다 — 조정 감지는 CANCELED인 건만
+    // 스캔하기 때문에, 이 전이로 entry_updated_at이 갱신되어도 불필요한 ADJUSTMENT가 생기지 않는다.
+    //
+    // 참고: 운영 배치(SettlementCompletionTasklet)는 대량 처리라 이 메서드가 아니라 SQL UPDATE로 전환한다.
+    // 이 메서드는 단건 처리나 테스트에서 쓰며, 양쪽이 같은 전이를 표현하도록 남겨둔다.
+    public void complete(Status completedStatus) {
+        this.status = completedStatus;
+    }
 }
